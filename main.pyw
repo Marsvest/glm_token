@@ -559,6 +559,16 @@ def _pill_refresh_image(x, y):
     u.ReleaseDC(None, hdcScreen)
 
 
+def _pill_create(x, y, w, h):
+    """Top-level layered overlay: noactivate + toolwindow + topmost."""
+    from ctypes import wintypes
+    return ctypes.windll.user32.CreateWindowExW(
+        0x80000 | 0x8000000 | 0x80 | 0x8,     # layered|noactivate|tool|topmost
+        _PILL_CLASS, "", 0x80000000 | 0x10000000,
+        x, y, w, h, None, None,
+        ctypes.windll.kernel32.GetModuleHandleW(None), None)
+
+
 def pill_thread():
     """Owns the pill: a top-level layered window pinned over the taskband.
     Embedding as a child of Shell_TrayWnd can't ever be seen: Win11
@@ -566,8 +576,7 @@ def pill_thread():
     global _pill_hwnd
     from ctypes import wintypes
     u = ctypes.windll.user32
-    k32 = ctypes.windll.kernel32
-    hinst = k32.GetModuleHandleW(None)
+    hinst = ctypes.windll.kernel32.GetModuleHandleW(None)
     wndproc = _WNDPROC(_pill_wndproc)
     wc = _WNDCLASSW()
     wc.style = 0x0008                       # CS_DBLCLKS
@@ -576,35 +585,39 @@ def pill_thread():
     wc.lpszClassName = _PILL_CLASS
     u.RegisterClassW(ctypes.byref(wc))
     x, y, w, h = dock_rect()
-    # layered | noactivate | toolwindow | topmost; WS_POPUP | WS_VISIBLE
-    _pill_hwnd = u.CreateWindowExW(0x80000 | 0x8000000 | 0x80 | 0x8,
-                                   _PILL_CLASS, "",
-                                   0x80000000 | 0x10000000,
-                                   x, y, w, h, None, None, hinst, None)
+    _pill_hwnd = _pill_create(x, y, w, h)
     _log(f"pill: overlay at ({x},{y}) {w}x{h}")
     _pill_refresh_image(x, y)
     version = -1
     m = wintypes.MSG()
-    fr = wintypes.RECT()
+    ticks = 0
+    cname = ctypes.create_unicode_buffer(64)
     while True:
         try:
             while u.PeekMessageW(ctypes.byref(m), 0, 0, 0, 1):
                 u.TranslateMessage(ctypes.byref(m))
                 u.DispatchMessageW(ctypes.byref(m))
             time.sleep(0.05)
-            # hide over fullscreen apps, or the pill floats on top of them
-            fg = u.GetForegroundWindow()
-            cover = fg and u.GetWindowRect(fg, ctypes.byref(fr)) and (
-                fr.right - fr.left >= u.GetSystemMetrics(0)
-                and fr.bottom - fr.top >= u.GetSystemMetrics(1))
-            u.ShowWindow(_pill_hwnd, 0 if cover else 1)    # SW_HIDE / SW_SHOW
+            ticks += 1
             nx, ny, nw, nh = dock_rect()
             with _state_lock:
                 ver = _state_version
             if (nx, ny, nw, nh) != (x, y, w, h) or ver != version:
+                if (nx, ny) != (x, y):
+                    _log(f"pill: re-dock ({x},{y}) -> ({nx},{ny})")
                 x, y, w, h = nx, ny, nw, nh
                 version = ver
                 _pill_refresh_image(x, y)
+            # tray clicks make the taskbar jump above us in the topmost band
+            # (SetWindowBand needs UIAccess — the cure is a fresh window)
+            if ticks % 40 == 0 and u.IsWindowVisible(_pill_hwnd):
+                u.GetClassNameW(u.WindowFromPoint(
+                    wintypes.POINT(x + w // 2, y + h // 2)), cname, 64)
+                if cname.value == "Shell_TrayWnd":
+                    _log("pill: buried by taskbar — recreate")
+                    u.DestroyWindow(_pill_hwnd)
+                    _pill_hwnd = _pill_create(x, y, w, h)
+                    _pill_refresh_image(x, y)
         except Exception as e:
             _log(f"pill loop crash: {e!r}")
             time.sleep(1)
